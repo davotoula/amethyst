@@ -2,8 +2,12 @@ name: Test/Build
 
 # EXPERIMENT BRANCH, never merged. Only the macOS desktop leg of build-desktop, as a matrix of
 # memory settings on one commit, with a memory sampler, to find out whether that leg is slow
-# because the 7 GB runner swaps. Runs on a push to any ci/** branch, so one push is one run;
+# because the runner swaps. Runs on a push to any ci/** branch, so one push is one run;
 # workflow_dispatch runs it again on the same commit without a push.
+#
+# macos-latest hands out two machines under one label: an Apple M1 with 3 CPUs and 7 GB, and an
+# Apple M2 Pro with 5 CPUs and 14 GB. A job cannot pick one, so every variant runs twice and every
+# result is keyed by the machine it landed on (MEMHW| in the log, and the job summary).
 on:
   push:
     branches: ['ci/**']
@@ -18,18 +22,20 @@ concurrency:
 
 jobs:
   build-desktop-macos:
-    name: macos (${{ matrix.variant }})
+    name: macos (${{ matrix.variant }} ${{ matrix.copy }})
     strategy:
       fail-fast: false
       matrix:
-        # current, current-2: nothing changed (gradle.properties: Gradle -Xmx6g, Kotlin daemon
-        #   -Xmx6g + 2g metaspace, parallel). Twice, because the same commit has taken 12 and 12
-        #   minutes but also 59 and 39 upstream: two controls say how much is noise.
+        # current: nothing changed (gradle.properties: Gradle -Xmx6g, Kotlin daemon -Xmx6g + 2g
+        #   metaspace, parallel, one worker per CPU). On the 7 GB machine it took 89 minutes.
         # in-process: no Kotlin daemon, one 6g JVM compiles (what job 144118283298 did by accident).
-        # smaller-heaps: Gradle -Xmx3g, Kotlin daemon -Xmx5g, the same metaspace and GC flags.
-        # max-workers-2: current, but two workers instead of three (the runner's CPUs), so compile
-        #   and tests overlap less.
-        variant: [current, current-2, in-process, smaller-heaps, max-workers-2]
+        # workers-1: current with one worker. On the 7 GB machine the Kotlin daemon compiled
+        #   :commons tests and :commonsUI at once in its one 6g heap, and its old generation
+        #   stayed full for over an hour; one worker means one compile at a time.
+        # workers-1-smaller: one worker, Gradle -Xmx3g, Kotlin daemon -Xmx5g with the same
+        #   metaspace and GC flags: whether one compile at a time fits the 7 GB machine.
+        variant: [current, in-process, workers-1, workers-1-smaller]
+        copy: [a, b]
     runs-on: macos-latest
     timeout-minutes: 120
     defaults:
@@ -50,14 +56,22 @@ jobs:
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
+      # Diagnostics only: nothing here may fail the job. The runner's shell has -e and pipefail,
+      # under which `sort | head` fails when head closes the pipe first.
       - name: Machine before Gradle
         run: |
+          set +e +o pipefail
+          mkdir -p "$RUNNER_TEMP/mem"
+          HW="$(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) CPUs, $(( $(sysctl -n hw.memsize) / 1073741824 )) GB"
+          echo "HW=$HW" >> "$GITHUB_ENV"
+          echo "MEMHW|$HW"
           sw_vers
           sysctl hw.memsize hw.ncpu hw.physicalcpu machdep.cpu.brand_string
           sysctl vm.swapusage
           vm_stat
           echo "--- biggest processes before Gradle"
-          ps -axo rss=,pid=,%cpu=,args= | sort -rn | head -8 | cut -c1-200
+          top -l 1 -o mem -n 8 -stats pid,mem,cmprs,command 2>/dev/null | tail -9
+          exit 0
 
       - name: Test + Build Desktop (gradle), sampled
         env:
@@ -65,10 +79,10 @@ jobs:
         run: |
           KOTLIN_GC="-XX:MaxMetaspaceSize=2g -XX:+UseParallelGC -XX:GCTimeLimit=50 -XX:GCHeapFreeLimit=10 -XX:+ExitOnOutOfMemoryError"
           case "$VARIANT" in
-            current|current-2) ARGS=() ;;
+            current) ARGS=() ;;
             in-process) ARGS=(-Pkotlin.compiler.execution.strategy=in-process) ;;
-            smaller-heaps) ARGS=("-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8" "-Pkotlin.daemon.jvmargs=-Xmx5g $KOTLIN_GC") ;;
-            max-workers-2) ARGS=(--max-workers=2) ;;
+            workers-1) ARGS=(--max-workers=1) ;;
+            workers-1-smaller) ARGS=(--max-workers=1 "-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8" "-Pkotlin.daemon.jvmargs=-Xmx5g $KOTLIN_GC") ;;
             *) echo "unknown variant $VARIANT"; exit 1 ;;
           esac
           mkdir -p "$RUNNER_TEMP/mem"
@@ -77,41 +91,47 @@ jobs:
           export SAMPLER_START
           .github/ci-mem-sampler.sh "$RUNNER_TEMP/mem/samples.txt" 30 &
           SAMPLER=$!
-          echo "MEMT|gradle-start|$(date -u +%H:%M:%S)|variant=$VARIANT|args=${ARGS[*]}"
+          echo "MEMT|gradle-start|$(date -u +%H:%M:%S)|variant=$VARIANT|hw=$HW|args=${ARGS[*]}"
           set +e
           ./gradlew "${ARGS[@]}" --profile :commons:jvmTest :desktopApp:test :desktopApp:packageDmg
           RC=$?
           set -e
           END=$(date +%s)
-          echo "MEMT|gradle-end|$(date -u +%H:%M:%S)|variant=$VARIANT|rc=$RC|gradle-step=$(( END - SAMPLER_START ))s"
+          RESULT="variant=$VARIANT|hw=$HW|rc=$RC|gradle-step=$(( END - SAMPLER_START ))s"
+          echo "MEMT|gradle-end|$(date -u +%H:%M:%S)|$RESULT"
+          echo "$RESULT" > "$RUNNER_TEMP/mem/result.txt"
           kill "$SAMPLER" || true
           exit "$RC"
 
       - name: Machine after Gradle
         if: always()
         run: |
+          set +e +o pipefail
+          mkdir -p "$RUNNER_TEMP/mem"
           .github/ci-mem-sampler.sh "$RUNNER_TEMP/mem/samples.txt" once
           sysctl vm.swapusage
           vm_stat
           # The Kotlin daemon logs why it stopped (OutOfMemoryError, GC limit, a signal); a JVM
           # that crashed leaves an hs_err file.
-          find "${TMPDIR:-/tmp}" /tmp -maxdepth 1 -name 'kotlin-daemon*.log' -exec cp {} "$RUNNER_TEMP/mem/" \; 2>/dev/null || true
-          find . "$HOME" -maxdepth 4 -name 'hs_err_pid*.log' -exec cp {} "$RUNNER_TEMP/mem/" \; 2>/dev/null || true
-          cp -R build/reports/profile "$RUNNER_TEMP/mem/" 2>/dev/null || true
+          find "${TMPDIR:-/tmp}" /tmp -maxdepth 1 -name 'kotlin-daemon*.log' -exec cp {} "$RUNNER_TEMP/mem/" \; 2>/dev/null
+          find . "$HOME" -maxdepth 4 -name 'hs_err_pid*.log' -exec cp {} "$RUNNER_TEMP/mem/" \; 2>/dev/null
+          cp -R build/reports/profile "$RUNNER_TEMP/mem/" 2>/dev/null
           ls -la "$RUNNER_TEMP/mem"
+          echo "| ${{ matrix.variant }} ${{ matrix.copy }} | $HW | $(cat "$RUNNER_TEMP/mem/result.txt" 2>/dev/null || echo 'Gradle did not run') |" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
 
       - name: Upload memory samples
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: Memory (${{ matrix.variant }})
+          name: Memory (${{ matrix.variant }} ${{ matrix.copy }})
           path: ${{ runner.temp }}/mem
 
       - name: Upload Desktop Test Reports
         uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: Desktop Test Reports (${{ matrix.variant }})
+          name: Desktop Test Reports (${{ matrix.variant }} ${{ matrix.copy }})
           path: |
             commons/build/reports/tests
             desktopApp/build/reports/tests
