@@ -33,16 +33,18 @@ sample() {
   now=$(date -u +%H:%M:%S)
   t=$(( $(date +%s) - START ))
   swap=$(sysctl -n vm.swapusage | tr -s ' ')
+  # The page size comes from vm_stat's own header: 16384 on Apple silicon, 4096 on Intel. Each
+  # count is the line's last field, whatever the label's word count.
   vm=$(vm_stat | awk '
     /page size of/ { ps = $8 }
-    /^Pages free/                   { free = $3 }
-    /^Pages wired down/             { wired = $4 }
-    /^Anonymous pages/              { anon = $3 }
-    /^File-backed pages/            { file = $3 }
-    /^Pages stored in compressor/   { stored = $5 }
-    /^Pages occupied by compressor/ { comp = $5 }
-    /^Swapins/                      { si = $2 }
-    /^Swapouts/                     { so = $2 }
+    /^Pages free/                   { free = $NF }
+    /^Pages wired down/             { wired = $NF }
+    /^Anonymous pages/              { anon = $NF }
+    /^File-backed pages/            { file = $NF }
+    /^Pages stored in compressor/   { stored = $NF }
+    /^Pages occupied by compressor/ { comp = $NF }
+    /^Swapins/                      { si = $NF }
+    /^Swapouts/                     { so = $NF }
     END {
       mb = ps / 1048576
       printf "free=%dM wired=%dM anonymous=%dM file=%dM compressed=%dM-in-%dM swapins=%d swapouts=%d",

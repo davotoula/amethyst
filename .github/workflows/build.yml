@@ -7,7 +7,8 @@ name: Test/Build
 #
 # macos-latest hands out two machines under one label: an Apple M1 with 3 CPUs and 7 GB, and an
 # Apple M2 Pro with 5 CPUs and 14 GB. A job cannot pick one, so every variant runs twice and every
-# result is keyed by the machine it landed on (MEMHW| in the log, and the job summary).
+# result is keyed by the machine it landed on (MEMHW| in the log, and the job summary). The Intel
+# label, macos-26-intel, is one machine: 4 CPUs and 14 GB.
 on:
   push:
     branches: ['ci/**']
@@ -22,21 +23,25 @@ concurrency:
 
 jobs:
   build-desktop-macos:
-    name: macos (${{ matrix.variant }} ${{ matrix.copy }})
+    name: macos (${{ matrix.variant }} ${{ matrix.copy }}, ${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
-        # current: nothing changed (gradle.properties: Gradle -Xmx6g, Kotlin daemon -Xmx6g + 2g
-        #   metaspace, parallel, one worker per CPU). On the 7 GB machine it took 89 minutes.
-        # in-process: no Kotlin daemon, one 6g JVM compiles (what job 144118283298 did by accident).
-        # workers-1: current with one worker. On the 7 GB machine the Kotlin daemon compiled
-        #   :commons tests and :commonsUI at once in its one 6g heap, and its old generation
-        #   stayed full for over an hour; one worker means one compile at a time.
-        # workers-1-smaller: one worker, Gradle -Xmx3g, Kotlin daemon -Xmx5g with the same
-        #   metaspace and GC flags: whether one compile at a time fits the 7 GB machine.
-        variant: [current, in-process, workers-1, workers-1-smaller]
-        copy: [a, b]
-    runs-on: macos-latest
+        # current on macos-26-intel: nothing changed, on GitHub's standard Intel runner (4 CPUs,
+        #   14 GB, free for public repositories). Also the test of whether the build and the DMG
+        #   work on Intel at all.
+        # in-process: no Kotlin daemon, one 6g JVM compiles. On the 7 GB machine it took 45 minutes
+        #   against the control's 79 and 88; this gives a second and third sample, or a 14 GB one.
+        # in-process-workers-1: in-process with one worker. In-process the one heap reached
+        #   6,143 of 6,144 MB with :commons tests and :commonsUI compiling in it at once.
+        include:
+          - { variant: current, copy: a, runner: macos-26-intel }
+          - { variant: current, copy: b, runner: macos-26-intel }
+          - { variant: in-process, copy: a, runner: macos-latest }
+          - { variant: in-process, copy: b, runner: macos-latest }
+          - { variant: in-process-workers-1, copy: a, runner: macos-latest }
+          - { variant: in-process-workers-1, copy: b, runner: macos-latest }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     defaults:
       run:
@@ -77,12 +82,10 @@ jobs:
         env:
           VARIANT: ${{ matrix.variant }}
         run: |
-          KOTLIN_GC="-XX:MaxMetaspaceSize=2g -XX:+UseParallelGC -XX:GCTimeLimit=50 -XX:GCHeapFreeLimit=10 -XX:+ExitOnOutOfMemoryError"
           case "$VARIANT" in
             current) ARGS=() ;;
             in-process) ARGS=(-Pkotlin.compiler.execution.strategy=in-process) ;;
-            workers-1) ARGS=(--max-workers=1) ;;
-            workers-1-smaller) ARGS=(--max-workers=1 "-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8" "-Pkotlin.daemon.jvmargs=-Xmx5g $KOTLIN_GC") ;;
+            in-process-workers-1) ARGS=(-Pkotlin.compiler.execution.strategy=in-process --max-workers=1) ;;
             *) echo "unknown variant $VARIANT"; exit 1 ;;
           esac
           mkdir -p "$RUNNER_TEMP/mem"
@@ -117,21 +120,21 @@ jobs:
           find . "$HOME" -maxdepth 4 -name 'hs_err_pid*.log' -exec cp {} "$RUNNER_TEMP/mem/" \; 2>/dev/null
           cp -R build/reports/profile "$RUNNER_TEMP/mem/" 2>/dev/null
           ls -la "$RUNNER_TEMP/mem"
-          echo "| ${{ matrix.variant }} ${{ matrix.copy }} | $HW | $(cat "$RUNNER_TEMP/mem/result.txt" 2>/dev/null || echo 'Gradle did not run') |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| ${{ matrix.variant }} ${{ matrix.copy }} | ${{ matrix.runner }} | $HW | $(cat "$RUNNER_TEMP/mem/result.txt" 2>/dev/null || echo 'Gradle did not run') |" >> "$GITHUB_STEP_SUMMARY"
           exit 0
 
       - name: Upload memory samples
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: Memory (${{ matrix.variant }} ${{ matrix.copy }})
+          name: Memory (${{ matrix.variant }} ${{ matrix.copy }}, ${{ matrix.runner }})
           path: ${{ runner.temp }}/mem
 
       - name: Upload Desktop Test Reports
         uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: Desktop Test Reports (${{ matrix.variant }} ${{ matrix.copy }})
+          name: Desktop Test Reports (${{ matrix.variant }} ${{ matrix.copy }}, ${{ matrix.runner }})
           path: |
             commons/build/reports/tests
             desktopApp/build/reports/tests
