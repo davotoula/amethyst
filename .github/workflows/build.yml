@@ -100,8 +100,8 @@ jobs:
       - name: Fetch WebRTC for iOS
         run: tools/webrtc-ios/fetch-webrtc-ios.sh
 
-      # The sampler runs from here to the end of the Xcode step, every 30 s, to the log and to a
-      # file, and is stopped in "Machine after Gradle".
+      # The sampler runs from here to the end of the Xcode step, every 30 s, to a file that the two
+      # sampled steps also print to their own log; it is stopped in "Machine after Gradle".
       - name: Start the memory sampler
         run: |
           set +e +o pipefail
@@ -124,6 +124,10 @@ jobs:
             *) echo "unknown variant $VARIANT"; exit 1 ;;
           esac
           mkdir -p "$RUNNER_TEMP/mem"
+          # Every sample also goes to this step's log, in case the runner dies before the upload.
+          tail -n 0 -F "$RUNNER_TEMP/mem/samples.txt" 2>/dev/null &
+          TAIL=$!
+          trap 'kill "$TAIL" 2>/dev/null || true' EXIT
           echo "MEMT|link-start|$(date -u +%H:%M:%S)|t=$(( $(date +%s) - SAMPLER_START ))s|variant=$VARIANT|hw=$HW|args=${ARGS[*]}"
           START=$(date +%s)
           set +e
@@ -141,6 +145,10 @@ jobs:
 
       - name: Build the Xcode project (unsigned, simulator), sampled
         run: |
+          # Every sample also goes to this step's log, in case the runner dies before the upload.
+          tail -n 0 -F "$RUNNER_TEMP/mem/samples.txt" 2>/dev/null &
+          TAIL=$!
+          trap 'kill "$TAIL" 2>/dev/null || true' EXIT
           echo "MEMT|xcode-start|$(date -u +%H:%M:%S)|t=$(( $(date +%s) - SAMPLER_START ))s"
           START=$(date +%s)
           brew install xcodegen
